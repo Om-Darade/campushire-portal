@@ -1,4 +1,3 @@
-import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -240,7 +239,8 @@ export async function initDatabase() {
     };
   }
 
-  // Local SQLite fallback
+  // Local SQLite fallback (lazy import so Postgres-only Node runtimes never require node:sqlite)
+  const { DatabaseSync } = await import('node:sqlite');
   const sqlite = new DatabaseSync(DB_PATH);
   sqlite.exec('PRAGMA foreign_keys = ON;');
   sqlite.exec('PRAGMA journal_mode = WAL;');
