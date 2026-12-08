@@ -397,9 +397,11 @@ app.post('/api/auth/send-verification-otp', requireAuth, authLimiter, async (req
 
   res.json({
     message:
-      delivery.mode === 'smtp'
+      delivery.mode === 'smtp' || delivery.mode === 'https_api'
         ? `Verification OTP sent via email to ${req.user.email}. Check your inbox (and spam folder).`
-        : `Verification OTP generated for ${req.user.email} (Local Mailbox mode).`,
+        : (await isLocalMailboxEnabled(db))
+        ? `Verification OTP generated for ${req.user.email} (Local Mailbox mode).`
+        : 'Email delivery is not configured on this server yet. Please ask TPO-ADMIN to connect Brevo API or Gmail HTTPS in Email Settings.',
     deliveryMode: delivery.mode,
     localMailboxAvailable: await isLocalMailboxEnabled(db),
   });
@@ -440,7 +442,9 @@ app.post('/api/auth/forgot-password', authLimiter, async (req, res) => {
     identifier.toLowerCase(),
   ]);
 
-  let deliveryMode = (await isLocalMailboxEnabled(db)) ? 'local_mailbox' : 'smtp';
+  const localAvail = await isLocalMailboxEnabled(db);
+  const statusNow = await getMailerStatus(db);
+  let deliveryMode = statusNow.configured ? statusNow.mode : localAvail ? 'local_mailbox' : 'unconfigured';
   if (user) {
     try {
       const delivery = await issueOtpForUser(user, 'password_reset');
@@ -454,18 +458,20 @@ app.post('/api/auth/forgot-password', authLimiter, async (req, res) => {
       });
     } catch (err) {
       return res.status(502).json({
-        error: `Could not send email via SMTP: ${err?.message || 'Check SMTP credentials.'}`,
+        error: `Could not send email: ${err?.message || 'Check email settings in TPO Admin.'}`,
       });
     }
   }
 
   res.json({
     message:
-      deliveryMode === 'smtp'
+      deliveryMode === 'smtp' || deliveryMode === 'https_api'
         ? 'If an account matches that College ID or Email, a 6-digit OTP has been sent to your real email inbox.'
-        : 'If an account matches that College ID or Email, a 6-digit OTP has been delivered (Local Mailbox mode).',
+        : localAvail
+        ? 'If an account matches that College ID or Email, a 6-digit OTP has been delivered (Local Mailbox mode).'
+        : 'Real email delivery is not configured yet on this server. Sign in as TPO-ADMIN -> Email Settings to connect Brevo API or Gmail HTTPS.',
     deliveryMode,
-    localMailboxAvailable: await isLocalMailboxEnabled(db),
+    localMailboxAvailable: localAvail,
   });
 });
 
@@ -560,8 +566,17 @@ app.put('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), async (req, re
   const cleanUser = String(smtp_user).trim();
   const numPort = Number(port) || 587;
   const isSecure = Boolean(secure) || numPort === 465;
+  const isHttpProvider = ['brevo_api', 'resend_api', 'gmail_https'].includes(provider);
 
-  if (!cleanHost || !cleanUser) {
+  if (provider === 'gmail_https') {
+    if (!cleanHost.startsWith('https://')) {
+      return res.status(400).json({ error: 'Please enter a valid https:// Google Apps Script Web App URL.' });
+    }
+  } else if (provider === 'brevo_api' || provider === 'resend_api') {
+    if (!String(from_email || cleanUser).trim()) {
+      return res.status(400).json({ error: 'Verified Sender Email (From Email) is required.' });
+    }
+  } else if (!cleanHost || !cleanUser) {
     return res.status(400).json({ error: 'SMTP Host and SMTP Email/Username are required.' });
   }
 
@@ -575,31 +590,58 @@ app.put('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), async (req, re
     effectivePass = decryptSecret(passEnc);
   }
 
-  if (!effectivePass) {
-    return res.status(400).json({ error: 'SMTP Password / App Password is required.' });
-  }
-
-  const cleanFromEmail = String(from_email || cleanUser).trim();
-  const cleanFromName = String(from_name || 'CampusHire T&P Cell').trim();
-
-  try {
-    await verifyAndTestSmtp(
-      {
-        host: cleanHost,
-        port: numPort,
-        secure: isSecure,
-        user: cleanUser,
-        pass: effectivePass,
-        fromName: cleanFromName,
-        fromEmail: cleanFromEmail,
-      },
-      String(test_email || '').trim()
-    );
-  } catch (err) {
+  if (!effectivePass && provider !== 'gmail_https') {
     return res.status(400).json({
-      error: `SMTP verification failed: ${err?.message || 'Check host, port, and App Password.'}`,
+      error: isHttpProvider ? 'API Key is required.' : 'SMTP Password / App Password is required.',
     });
   }
+
+  const cleanFromEmail = String(from_email || cleanUser || 'noreply@campushire.app').trim();
+  const cleanFromName = String(from_name || 'CampusHire T&P Cell').trim();
+
+  const verifyCfg =
+    provider === 'brevo_api' || provider === 'resend_api'
+      ? {
+          transportType: provider,
+          host: provider === 'brevo_api' ? 'api.brevo.com (HTTPS 443)' : 'api.resend.com (HTTPS 443)',
+          apiKey: effectivePass,
+          fromName: cleanFromName,
+          fromEmail: cleanFromEmail,
+        }
+      : provider === 'gmail_https'
+      ? {
+          transportType: 'gmail_https',
+          host: cleanHost,
+          webhookUrl: cleanHost,
+          apiKey: effectivePass,
+          fromName: cleanFromName,
+          fromEmail: cleanFromEmail,
+        }
+      : {
+          transportType: 'smtp',
+          host: cleanHost,
+          port: numPort,
+          secure: isSecure,
+          user: cleanUser,
+          pass: effectivePass,
+          fromName: cleanFromName,
+          fromEmail: cleanFromEmail,
+        };
+
+  try {
+    await verifyAndTestSmtp(verifyCfg, String(test_email || '').trim());
+  } catch (err) {
+    return res.status(400).json({
+      error: `Email verification failed: ${err?.message || 'Check your credentials.'}`,
+    });
+  }
+
+  const storedHost =
+    provider === 'brevo_api'
+      ? 'api.brevo.com'
+      : provider === 'resend_api'
+      ? 'api.resend.com'
+      : cleanHost;
 
   await db.run(
     `INSERT INTO smtp_settings (id, enabled, provider, host, port, secure, smtp_user, smtp_pass_enc, from_name, from_email, updated_at)
@@ -615,21 +657,21 @@ app.put('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), async (req, re
        from_name = excluded.from_name,
        from_email = excluded.from_email,
        updated_at = CURRENT_TIMESTAMP`,
-    [provider, cleanHost, numPort, isSecure ? 1 : 0, cleanUser, passEnc, cleanFromName, cleanFromEmail]
+    [provider, storedHost, isHttpProvider ? 443 : numPort, isHttpProvider || isSecure ? 1 : 0, cleanUser, passEnc, cleanFromName, cleanFromEmail]
   );
 
   await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'SMTP_CONFIGURED',
-    details: `Configured real SMTP (${cleanHost}:${numPort} as ${cleanUser})`,
+    details: `Configured email delivery (${provider} via ${storedHost})`,
     ipAddress: req.ip,
   });
 
   res.json({
     message: test_email
-      ? `SMTP verified & saved! Test email sent to ${test_email}.`
-      : 'SMTP verified & saved! Real OTP emails are now active.',
+      ? `Email verified & saved! Test email sent to ${test_email}.`
+      : 'Email delivery verified & saved! Real OTP emails are now active.',
     status: await getMailerStatus(db),
   });
 });

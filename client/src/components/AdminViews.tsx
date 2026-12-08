@@ -1225,14 +1225,21 @@ export const AdminNoticesAndLogs: React.FC<{
   );
 };
 
-/* ===================== ADMIN EMAIL / SMTP SETTINGS ===================== */
+/* ===================== ADMIN EMAIL / HTTPS & SMTP SETTINGS ===================== */
 
-const SMTP_PRESETS = [
-  { id: 'gmail', label: 'Gmail (App Password)', host: 'smtp.gmail.com', port: 587, secure: false },
-  { id: 'outlook', label: 'Outlook / Office 365', host: 'smtp.office365.com', port: 587, secure: false },
-  { id: 'brevo', label: 'Brevo SMTP Relay', host: 'smtp-relay.brevo.com', port: 587, secure: false },
-  { id: 'custom', label: 'Custom SMTP Server', host: '', port: 587, secure: false },
+const EMAIL_PRESETS = [
+  { id: 'brevo_api', label: 'Brevo HTTPS API (Render Free)', host: 'api.brevo.com', port: 443, secure: true },
+  { id: 'gmail_https', label: 'Gmail HTTPS Bridge (Apps Script)', host: '', port: 443, secure: true },
+  { id: 'resend_api', label: 'Resend HTTPS API', host: 'api.resend.com', port: 443, secure: true },
+  { id: 'gmail', label: 'Gmail SMTP (Local / VPS)', host: 'smtp.gmail.com', port: 587, secure: false },
+  { id: 'custom', label: 'Custom SMTP', host: '', port: 587, secure: false },
 ];
+
+const APPS_SCRIPT_CODE = `function doPost(e) {
+  var d = JSON.parse(e.postData.contents);
+  MailApp.sendEmail({ to: d.to, subject: d.subject, body: d.text, htmlBody: d.html, name: d.fromName || 'CampusHire' });
+  return ContentService.createTextOutput(JSON.stringify({ ok: true })).setMimeType(ContentService.MimeType.JSON);
+}`;
 
 export const AdminEmailSettings: React.FC<{
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -1243,15 +1250,16 @@ export const AdminEmailSettings: React.FC<{
     host: string | null;
     fromEmail: string | null;
     source: string | null;
+    isRenderHosted?: boolean;
   } | null>(null);
   const [hasSavedPassword, setHasSavedPassword] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [form, setForm] = useState({
-    provider: 'gmail',
-    host: 'smtp.gmail.com',
-    port: 587,
-    secure: false,
+    provider: 'brevo_api',
+    host: 'api.brevo.com',
+    port: 443,
+    secure: true,
     smtp_user: '',
     smtp_pass: '',
     from_name: 'CampusHire T&P Cell',
@@ -1264,6 +1272,7 @@ export const AdminEmailSettings: React.FC<{
       const res = await api.get<{
         status: any;
         settings: {
+          enabled: boolean;
           provider: string;
           host: string;
           port: number;
@@ -1278,16 +1287,16 @@ export const AdminEmailSettings: React.FC<{
       setHasSavedPassword(res.settings.has_password);
       setForm((prev) => ({
         ...prev,
-        provider: res.settings.provider || 'gmail',
-        host: res.settings.host || 'smtp.gmail.com',
-        port: res.settings.port || 587,
+        provider: res.settings.enabled ? res.settings.provider : res.status?.isRenderHosted ? 'brevo_api' : res.settings.provider || 'brevo_api',
+        host: res.settings.enabled ? res.settings.host : res.status?.isRenderHosted ? 'api.brevo.com' : res.settings.host || 'api.brevo.com',
+        port: res.settings.port || 443,
         secure: Boolean(res.settings.secure),
         smtp_user: res.settings.smtp_user || '',
         from_name: res.settings.from_name || 'CampusHire T&P Cell',
         from_email: res.settings.from_email || '',
       }));
     } catch (err: unknown) {
-      onNotify(err instanceof Error ? err.message : 'Failed loading SMTP settings', 'error');
+      onNotify(err instanceof Error ? err.message : 'Failed loading email settings', 'error');
     }
   };
 
@@ -1296,16 +1305,20 @@ export const AdminEmailSettings: React.FC<{
   }, []);
 
   const applyPreset = (id: string) => {
-    const p = SMTP_PRESETS.find((x) => x.id === id);
+    const p = EMAIL_PRESETS.find((x) => x.id === id);
     if (!p) return;
     setForm((prev) => ({
       ...prev,
       provider: p.id,
-      host: p.host || prev.host,
+      host: p.id === 'gmail_https' ? (prev.host.startsWith('https://') ? prev.host : '') : p.host || prev.host,
       port: p.port,
       secure: p.secure,
     }));
   };
+
+  const isApiKeyProvider = form.provider === 'brevo_api' || form.provider === 'resend_api';
+  const isBridgeProvider = form.provider === 'gmail_https';
+  const isSmtpProvider = !isApiKeyProvider && !isBridgeProvider;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1317,7 +1330,7 @@ export const AdminEmailSettings: React.FC<{
       setHasSavedPassword(true);
       onNotify(res.message, 'success');
     } catch (err: unknown) {
-      onNotify(err instanceof Error ? err.message : 'SMTP verification failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Email verification failed', 'error');
     } finally {
       setSaving(false);
     }
@@ -1329,7 +1342,7 @@ export const AdminEmailSettings: React.FC<{
       setStatus(res.status);
       onNotify(res.message, 'success');
     } catch (err: unknown) {
-      onNotify(err instanceof Error ? err.message : 'Failed disabling SMTP', 'error');
+      onNotify(err instanceof Error ? err.message : 'Failed disabling email config', 'error');
     }
   };
 
@@ -1343,10 +1356,10 @@ export const AdminEmailSettings: React.FC<{
             </div>
             <div>
               <h3 className="font-display font-bold text-lg text-slate-900">
-                Real Email Delivery (Nodemailer SMTP)
+                Real Email Delivery (HTTPS API &amp; SMTP)
               </h3>
               <p className="text-xs text-slate-500">
-                Send real OTP verification &amp; password reset emails directly to students&apos; personal/college inboxes.
+                Deliver real OTP verification &amp; password reset emails directly to students&apos; real inboxes.
               </p>
             </div>
           </div>
@@ -1357,19 +1370,24 @@ export const AdminEmailSettings: React.FC<{
                 : 'bg-amber-50 text-amber-700 border border-amber-200'
             }`}
           >
-            {status?.configured ? `Active: ${status.host}` : 'Not Connected (Local Preview)'}
+            {status?.configured ? `Active: ${status.host}` : 'Not Configured Yet'}
           </span>
         </div>
 
+        <div className="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-950 leading-relaxed">
+          <strong>Important for Render Free Hosting:</strong> Render&apos;s free tier blocks outbound SMTP ports (465 &amp; 587).
+          Choose <strong>Brevo HTTPS API</strong> (free 300 emails/day) or <strong>Gmail HTTPS Bridge</strong> (uses your own Gmail over port 443) so emails work reliably on Render!
+        </div>
+
         <div>
-          <label className="block text-xs font-semibold text-slate-600 mb-2">Quick Provider Preset</label>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {SMTP_PRESETS.map((p) => (
+          <label className="block text-xs font-semibold text-slate-600 mb-2">Delivery Method</label>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {EMAIL_PRESETS.map((p) => (
               <button
                 key={p.id}
                 type="button"
                 onClick={() => applyPreset(p.id)}
-                className={`px-3 py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                className={`px-3 py-2 rounded-xl text-xs font-semibold border transition text-left cursor-pointer ${
                   form.provider === p.id
                     ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
                     : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
@@ -1382,58 +1400,87 @@ export const AdminEmailSettings: React.FC<{
         </div>
 
         <form onSubmit={handleSave} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-slate-600 mb-1">SMTP Host *</label>
+          {isBridgeProvider && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                Google Apps Script Web App URL *
+              </label>
               <input
-                type="text"
+                type="url"
                 required
                 value={form.host}
                 onChange={(e) => setForm({ ...form, host: e.target.value })}
-                placeholder="smtp.gmail.com"
+                placeholder="https://script.google.com/macros/s/.../exec"
                 className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
               />
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Port *</label>
-              <input
-                type="number"
-                required
-                value={form.port}
-                onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-          </div>
+          )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {isSmtpProvider && (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">SMTP Host *</label>
+                  <input
+                    type="text"
+                    required
+                    value={form.host}
+                    onChange={(e) => setForm({ ...form, host: e.target.value })}
+                    placeholder="smtp.gmail.com"
+                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Port *</label>
+                  <input
+                    type="number"
+                    required
+                    value={form.port}
+                    onChange={(e) => setForm({ ...form, port: Number(e.target.value) })}
+                    className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  SMTP Email / Username *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={form.smtp_user}
+                  onChange={(e) => setForm({ ...form, smtp_user: e.target.value })}
+                  placeholder="your-email@gmail.com"
+                  className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
+                />
+              </div>
+            </>
+          )}
+
+          {!isBridgeProvider && (
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">
-                SMTP Email / Username *
-              </label>
-              <input
-                type="text"
-                required
-                value={form.smtp_user}
-                onChange={(e) => setForm({ ...form, smtp_user: e.target.value })}
-                placeholder="your-email@gmail.com"
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                SMTP Password / App Password {hasSavedPassword ? '(leave blank to keep saved)' : '*'}
+                {isApiKeyProvider
+                  ? `${form.provider === 'brevo_api' ? 'Brevo' : 'Resend'} API Key`
+                  : 'SMTP Password / App Password'}{' '}
+                {hasSavedPassword ? '(leave blank to keep saved)' : '*'}
               </label>
               <input
                 type="password"
                 required={!hasSavedPassword}
                 value={form.smtp_pass}
                 onChange={(e) => setForm({ ...form, smtp_pass: e.target.value })}
-                placeholder="16-char Gmail App Password"
+                placeholder={
+                  form.provider === 'brevo_api'
+                    ? 'xkeysib-...'
+                    : form.provider === 'resend_api'
+                    ? 're_...'
+                    : '16-char Gmail App Password'
+                }
                 className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
               />
             </div>
-          </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -1447,13 +1494,14 @@ export const AdminEmailSettings: React.FC<{
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">
-                From Email (defaults to SMTP Email)
+                {isApiKeyProvider ? 'Verified Sender Email *' : 'From Email (optional)'}
               </label>
               <input
                 type="email"
+                required={isApiKeyProvider}
                 value={form.from_email}
                 onChange={(e) => setForm({ ...form, from_email: e.target.value })}
-                placeholder="noreply@college.edu"
+                placeholder="your-verified-email@gmail.com"
                 className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm"
               />
             </div>
@@ -1479,11 +1527,11 @@ export const AdminEmailSettings: React.FC<{
                 onClick={handleDisable}
                 className="px-4 py-2 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold cursor-pointer"
               >
-                Disable Database SMTP
+                Disable Database Mailer
               </button>
             ) : (
               <span className="text-xs text-slate-400">
-                Credentials are encrypted at rest with AES-256-GCM.
+                API keys &amp; passwords are encrypted at rest with AES-256-GCM.
               </span>
             )}
             <button
@@ -1498,28 +1546,62 @@ export const AdminEmailSettings: React.FC<{
         </form>
       </div>
 
-      {/* Gmail App Password Guide */}
+      {/* Dynamic Setup Guide */}
       <div className="bg-white rounded-2xl border border-slate-200 p-6 h-fit space-y-4 card-elevated">
-        <h3 className="font-display font-bold text-base text-slate-900">
-          How to Connect Gmail in 60 Seconds
-        </h3>
-        <ol className="space-y-3 text-xs text-slate-600 list-decimal list-inside leading-relaxed">
-          <li>
-            Enable <strong>2-Step Verification</strong> on your Google Account (<code className="text-slate-800">myaccount.google.com/security</code>).
-          </li>
-          <li>
-            Search for <strong>App passwords</strong> in Google Account Security and create one named <em>CampusHire</em>.
-          </li>
-          <li>
-            Copy the <strong>16-character App Password</strong> (without spaces) and paste it into <em>SMTP Password</em> on the left.
-          </li>
-          <li>
-            Enter your real email in <em>Send Live Test Email To</em> and click <strong>Verify, Save &amp; Test Real Email</strong>.
-          </li>
-        </ol>
-        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-500">
-          Once saved, every new student Email Verification OTP and Forgot Password OTP will be delivered straight to the user&apos;s real email inbox via Nodemailer.
-        </div>
+        {form.provider === 'brevo_api' ? (
+          <>
+            <h3 className="font-display font-bold text-base text-slate-900">
+              Brevo Free HTTPS Setup (Works on Render Free)
+            </h3>
+            <ol className="space-y-3 text-xs text-slate-600 list-decimal list-inside leading-relaxed">
+              <li>
+                Create a free account on <strong>brevo.com</strong> (300 emails/day free, no credit card).
+              </li>
+              <li>
+                Go to <strong>SMTP &amp; API → API Keys</strong> and generate an API key (<code className="text-slate-800">xkeysib-...</code>).
+              </li>
+              <li>
+                Enter the Gmail/email you signed up with in <em>Verified Sender Email</em>.
+              </li>
+              <li>
+                Enter your email in <em>Send Live Test Email To</em> and click <strong>Verify, Save &amp; Test Real Email</strong>.
+              </li>
+            </ol>
+          </>
+        ) : form.provider === 'gmail_https' ? (
+          <>
+            <h3 className="font-display font-bold text-base text-slate-900">
+              Send From Your Gmail on Render Free
+            </h3>
+            <ol className="space-y-2.5 text-xs text-slate-600 list-decimal list-inside leading-relaxed">
+              <li>Open <strong>script.google.com</strong> → <strong>New Project</strong>.</li>
+              <li>Paste this 4-line script &amp; click <strong>Deploy → New deployment → Web app</strong> (Execute as: <em>Me</em>, Who has access: <em>Anyone</em>):</li>
+            </ol>
+            <pre className="p-3 rounded-xl bg-slate-900 text-slate-100 text-[10px] overflow-x-auto leading-relaxed">
+              {APPS_SCRIPT_CODE}
+            </pre>
+            <p className="text-xs text-slate-600">
+              3. Paste the generated <code className="text-slate-800">https://script.google.com/macros/s/.../exec</code> URL on the left and test!
+            </p>
+          </>
+        ) : (
+          <>
+            <h3 className="font-display font-bold text-base text-slate-900">
+              Gmail App Password Setup (Local / VPS)
+            </h3>
+            <ol className="space-y-3 text-xs text-slate-600 list-decimal list-inside leading-relaxed">
+              <li>
+                Enable <strong>2-Step Verification</strong> on your Google Account (<code className="text-slate-800">myaccount.google.com/security</code>).
+              </li>
+              <li>
+                Create an <strong>App password</strong> named <em>CampusHire</em> and paste the 16-char code.
+              </li>
+              <li>
+                Note: For Render Free cloud hosting, switch to <strong>Brevo HTTPS API</strong> or <strong>Gmail HTTPS Bridge</strong> above because Render Free blocks SMTP ports 465/587.
+              </li>
+            </ol>
+          </>
+        )}
       </div>
     </div>
   );

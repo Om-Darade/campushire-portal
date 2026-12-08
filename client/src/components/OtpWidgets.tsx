@@ -234,14 +234,17 @@ export const EmailVerifyModal: React.FC<{
   const [verifying, setVerifying] = useState(false);
   const [cooldown, setCooldown] = useState(0);
   const [mailboxOpen, setMailboxOpen] = useState(false);
-  const [mailerConfigured, setMailerConfigured] = useState(false);
+  const [mailerStatus, setMailerStatus] = useState<{ configured: boolean; localMailboxAvailable?: boolean }>({
+    configured: false,
+    localMailboxAvailable: false,
+  });
   const [err, setErr] = useState('');
 
   useEffect(() => {
     if (!open) return;
     api
-      .get<{ configured: boolean }>('/api/auth/mailer-status')
-      .then((res) => setMailerConfigured(res.configured))
+      .get<{ configured: boolean; localMailboxAvailable?: boolean }>('/api/auth/mailer-status')
+      .then((res) => setMailerStatus(res))
       .catch(() => {});
   }, [open]);
 
@@ -328,11 +331,11 @@ export const EmailVerifyModal: React.FC<{
               >
                 {cooldown > 0 ? `Resend OTP in ${cooldown}s` : sending ? 'Sending...' : 'Send / Resend OTP'}
               </button>
-              {mailerConfigured ? (
+              {mailerStatus.configured ? (
                 <span className="text-[11px] font-semibold text-emerald-700">
                   Real Email Delivery Active
                 </span>
-              ) : (
+              ) : mailerStatus.localMailboxAvailable ? (
                 <button
                   type="button"
                   onClick={() => setMailboxOpen(true)}
@@ -341,6 +344,10 @@ export const EmailVerifyModal: React.FC<{
                   <Inbox className="w-3.5 h-3.5" />
                   Local Preview Inbox
                 </button>
+              ) : (
+                <span className="text-[11px] font-medium text-amber-700">
+                  Email setup needed in TPO-ADMIN
+                </span>
               )}
             </div>
 

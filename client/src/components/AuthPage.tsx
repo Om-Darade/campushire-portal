@@ -38,15 +38,26 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onSuccess }) => {
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [mailboxOpen, setMailboxOpen] = useState(false);
-  const [mailerStatus, setMailerStatus] = useState<{ configured: boolean; host: string | null }>({
+  const [mailerStatus, setMailerStatus] = useState<{
+    configured: boolean;
+    host: string | null;
+    localMailboxAvailable?: boolean;
+  }>({
     configured: false,
     host: null,
+    localMailboxAvailable: false,
   });
 
   useEffect(() => {
     api
-      .get<{ configured: boolean; host: string | null }>('/api/auth/mailer-status')
-      .then((res) => setMailerStatus({ configured: res.configured, host: res.host }))
+      .get<{ configured: boolean; host: string | null; localMailboxAvailable?: boolean }>('/api/auth/mailer-status')
+      .then((res) =>
+        setMailerStatus({
+          configured: res.configured,
+          host: res.host,
+          localMailboxAvailable: res.localMailboxAvailable,
+        })
+      )
       .catch(() => {});
   }, []);
 
@@ -618,9 +629,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onSuccess }) => {
                   </button>
                   {mailerStatus.configured ? (
                     <span className="text-[11px] font-semibold text-emerald-700">
-                      Sent via Real SMTP ({mailerStatus.host})
+                      Sent via {mailerStatus.host}
                     </span>
-                  ) : (
+                  ) : mailerStatus.localMailboxAvailable ? (
                     <button
                       type="button"
                       onClick={() => setMailboxOpen(true)}
@@ -629,6 +640,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onSuccess }) => {
                       <Inbox className="w-3.5 h-3.5" />
                       Local Preview Inbox
                     </button>
+                  ) : (
+                    <span className="text-[11px] font-medium text-amber-700">
+                      Configure in TPO-ADMIN → Email
+                    </span>
                   )}
                 </div>
 
@@ -712,7 +727,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onSuccess }) => {
                         <span className="text-[11px] font-semibold text-emerald-700">
                           Sent to your real email ({mailerStatus.host})
                         </span>
-                      ) : (
+                      ) : mailerStatus.localMailboxAvailable ? (
                         <button
                           type="button"
                           onClick={() => setMailboxOpen(true)}
@@ -721,6 +736,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onSuccess }) => {
                           <Inbox className="w-3.5 h-3.5" />
                           Local Preview Inbox
                         </button>
+                      ) : (
+                        <span className="text-[11px] font-medium text-amber-700">
+                          Configure in TPO-ADMIN → Email
+                        </span>
                       )}
                     </div>
                     <OtpInputBoxes value={forgotOtp} onChange={setForgotOtp} disabled={loading} />
