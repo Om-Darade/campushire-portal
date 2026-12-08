@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { User } from '../types';
+import { CreatorBadge } from './CreatorBadge';
 import { LocalWebmailModal, OtpInputBoxes } from './OtpWidgets';
 
 interface AuthPageProps {
@@ -278,6 +279,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({ onSuccess }) => {
               Strict PDF validation with direct T&amp;P recruiter shortlist export &amp; round scheduling.
             </p>
           </div>
+        </div>
+
+        <div className="relative z-10 mt-8 pt-5 border-t border-white/10">
+          <CreatorBadge variant="dark" />
         </div>
       </div>
 

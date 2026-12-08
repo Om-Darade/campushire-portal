@@ -1,7 +1,7 @@
 import nodemailer from 'nodemailer';
 import { decryptSecret } from './security.js';
 
-export function getActiveSmtpConfig(db) {
+export async function getActiveSmtpConfig(db) {
   if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
     const port = Number(process.env.SMTP_PORT || 587);
     return {
@@ -18,7 +18,7 @@ export function getActiveSmtpConfig(db) {
   }
 
   if (!db) return null;
-  const row = db.prepare('SELECT * FROM smtp_settings WHERE id = 1').get();
+  const row = await db.get('SELECT * FROM smtp_settings WHERE id = 1');
   if (!row || !row.enabled || !row.host || !row.smtp_user || !row.smtp_pass_enc) {
     return null;
   }
@@ -39,8 +39,8 @@ export function getActiveSmtpConfig(db) {
   };
 }
 
-export function getMailerStatus(db) {
-  const cfg = getActiveSmtpConfig(db);
+export async function getMailerStatus(db) {
+  const cfg = await getActiveSmtpConfig(db);
   if (cfg) {
     return {
       configured: true,
@@ -61,8 +61,9 @@ export function getMailerStatus(db) {
   };
 }
 
-export function isLocalMailboxEnabled(db) {
-  return !getActiveSmtpConfig(db) && process.env.NODE_ENV !== 'production';
+export async function isLocalMailboxEnabled(db) {
+  const cfg = await getActiveSmtpConfig(db);
+  return !cfg && process.env.NODE_ENV !== 'production';
 }
 
 function createTransporter(cfg) {
@@ -131,7 +132,7 @@ export async function sendOtpEmail(db, { toEmail, fullName, collegeId, otp, purp
     </div>
   `;
 
-  const cfg = getActiveSmtpConfig(db);
+  const cfg = await getActiveSmtpConfig(db);
   if (cfg) {
     const transporter = createTransporter(cfg);
     await transporter.sendMail({
@@ -144,11 +145,11 @@ export async function sendOtpEmail(db, { toEmail, fullName, collegeId, otp, purp
     return { mode: 'smtp', host: cfg.host };
   }
 
-  // Fallback only when SMTP is not configured yet
-  db.prepare(`
-    INSERT INTO mail_outbox (to_email, subject, body_text, body_html, purpose)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(toEmail, subject, bodyText, bodyHtml, purpose);
+  await db.run(
+    `INSERT INTO mail_outbox (to_email, subject, body_text, body_html, purpose)
+     VALUES (?, ?, ?, ?, ?)`,
+    [toEmail, subject, bodyText, bodyHtml, purpose]
+  );
 
   return { mode: 'local_mailbox' };
 }

@@ -13,6 +13,7 @@ import { initDatabase, UPLOADS_DIR } from './db.js';
 import { seedDatabaseIfEmpty } from './seed.js';
 import {
   clearSessionCookie,
+  decryptSecret,
   encryptSecret,
   extractToken,
   generateSixDigitOtp,
@@ -47,8 +48,8 @@ if (fs.existsSync(envPath)) {
 }
 const PORT = Number(process.env.PORT) || 5000;
 
-const db = initDatabase();
-seedDatabaseIfEmpty(db);
+const db = await initDatabase();
+await seedDatabaseIfEmpty(db);
 
 const app = express();
 app.set('trust proxy', 1);
@@ -81,8 +82,18 @@ const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
 });
 
+function parseDbTimestampMs(val) {
+  if (!val) return NaN;
+  if (val instanceof Date) return val.getTime();
+  const s = String(val);
+  if (s.endsWith('Z') || s.includes('T') || s.includes('+')) {
+    return new Date(s).getTime();
+  }
+  return new Date(`${s}Z`).getTime();
+}
+
 // Authentication middleware
-function requireAuth(req, res, next) {
+async function requireAuth(req, res, next) {
   const token = extractToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Authentication required. Please log in with your College ID.' });
@@ -91,7 +102,7 @@ function requireAuth(req, res, next) {
   if (!payload) {
     return res.status(401).json({ error: 'Session expired or invalid. Please log in again.' });
   }
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(payload.userId);
+  const user = await db.get('SELECT * FROM users WHERE id = ?', [payload.userId]);
   if (!user) {
     return res.status(401).json({ error: 'Account no longer exists.' });
   }
@@ -117,7 +128,7 @@ function formatDriveRow(drive, studentUser = null, application = null, applicant
     allowed_branches: safeJsonParse(drive.allowed_branches_json, []),
     allow_backlog_history: Boolean(drive.allow_backlog_history),
     allow_already_placed: Boolean(drive.allow_already_placed),
-    applicant_count: applicantCount,
+    applicant_count: Number(applicantCount) || 0,
     my_application: application || null,
   };
 
@@ -137,7 +148,7 @@ function safeCsvCell(value) {
 
 // ======================= AUTH ROUTES =======================
 
-app.post('/api/auth/login', authLimiter, (req, res) => {
+app.post('/api/auth/login', authLimiter, async (req, res) => {
   const collegeId = String(req.body?.college_id || '').trim().toUpperCase();
   const password = String(req.body?.password || '');
 
@@ -145,9 +156,9 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
     return res.status(400).json({ error: 'College ID and password are required.' });
   }
 
-  const user = db.prepare('SELECT * FROM users WHERE college_id = ?').get(collegeId);
+  const user = await db.get('SELECT * FROM users WHERE college_id = ?', [collegeId]);
   if (!user || !verifyPassword(password, user.password_hash)) {
-    logAudit(db, {
+    await logAudit(db, {
       userId: user?.id || null,
       collegeId,
       action: 'LOGIN_FAILED',
@@ -160,7 +171,7 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
   const token = signSessionToken({ userId: user.id, role: user.role, collegeId: user.college_id });
   setSessionCookie(res, token, req);
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: user.id,
     collegeId: user.college_id,
     action: 'LOGIN_SUCCESS',
@@ -226,23 +237,24 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     return res.status(400).json({ error: '10th and 12th percentages must be between 35 and 100.' });
   }
 
-  const existing = db.prepare('SELECT id FROM users WHERE college_id = ? OR email = ?').get(cleanId, cleanEmail);
+  const existing = await db.get('SELECT id FROM users WHERE college_id = ? OR email = ?', [cleanId, cleanEmail]);
   if (existing) {
     return res.status(409).json({ error: 'An account with this College ID or Email already exists.' });
   }
 
   const passwordHash = hashPassword(password);
-  const result = db.prepare(`
-    INSERT INTO users (
+  const result = await db.run(
+    `INSERT INTO users (
       college_id, password_hash, role, full_name, email, phone, department, batch_year,
       cgpa, tenth_pct, twelfth_pct, active_backlogs, history_backlogs, is_verified, email_verified
-    ) VALUES (?, ?, 'student', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
-  `).run(
-    cleanId, passwordHash, cleanName, cleanEmail, String(phone).trim(),
-    cleanDept, numBatch, numCgpa, numTenth, numTwelfth, numActive, numHistory
+    ) VALUES (?, ?, 'student', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+    [
+      cleanId, passwordHash, cleanName, cleanEmail, String(phone).trim(),
+      cleanDept, numBatch, numCgpa, numTenth, numTwelfth, numActive, numHistory,
+    ]
   );
 
-  const newUser = db.prepare('SELECT * FROM users WHERE id = ?').get(result.lastInsertRowid);
+  const newUser = await db.get('SELECT * FROM users WHERE id = ?', [result.lastInsertRowid]);
   const token = signSessionToken({ userId: newUser.id, role: newUser.role, collegeId: newUser.college_id });
   setSessionCookie(res, token, req);
 
@@ -255,16 +267,17 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     console.error('Registration OTP mail error:', mailWarning);
   }
 
-  db.prepare(`
-    INSERT INTO notifications (user_id, title, message, type, link_tab)
-    VALUES (?, ?, ?, 'info', 'profile')
-  `).run(
-    newUser.id,
-    'Verify Email & Upload Resume',
-    'Please verify your college email using the 6-digit OTP sent to your inbox, then upload your PDF resume to apply for drives.'
+  await db.run(
+    `INSERT INTO notifications (user_id, title, message, type, link_tab)
+     VALUES (?, ?, ?, 'info', 'profile')`,
+    [
+      newUser.id,
+      'Verify Email & Upload Resume',
+      'Please verify your college email using the 6-digit OTP sent to your inbox, then upload your PDF resume to apply for drives.',
+    ]
   );
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: newUser.id,
     collegeId: newUser.college_id,
     action: 'STUDENT_REGISTERED',
@@ -277,7 +290,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     token,
     deliveryMode: delivery.mode,
     mailWarning,
-    localMailboxAvailable: isLocalMailboxEnabled(db),
+    localMailboxAvailable: await isLocalMailboxEnabled(db),
   });
 });
 
@@ -286,14 +299,15 @@ async function issueOtpForUser(user, purpose) {
   const otpHash = hashOtp(otp);
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
-  db.prepare(`UPDATE otp_tokens SET used = 1 WHERE user_id = ? AND purpose = ? AND used = 0`).run(
+  await db.run(`UPDATE otp_tokens SET used = 1 WHERE user_id = ? AND purpose = ? AND used = 0`, [
     user.id,
-    purpose
+    purpose,
+  ]);
+  await db.run(
+    `INSERT INTO otp_tokens (user_id, email, purpose, otp_hash, expires_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [user.id, user.email, purpose, otpHash, expiresAt]
   );
-  db.prepare(`
-    INSERT INTO otp_tokens (user_id, email, purpose, otp_hash, expires_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(user.id, user.email, purpose, otpHash, expiresAt);
 
   return sendOtpEmail(db, {
     toEmail: user.email,
@@ -304,27 +318,28 @@ async function issueOtpForUser(user, purpose) {
   });
 }
 
-function verifyOtpForUser(userId, purpose, otp) {
+async function verifyOtpForUser(userId, purpose, otp) {
   const cleanOtp = String(otp || '').trim();
   if (!/^\d{6}$/.test(cleanOtp)) {
     return { ok: false, error: 'Please enter a valid 6-digit numeric OTP.' };
   }
 
-  const record = db.prepare(`
-    SELECT * FROM otp_tokens
-    WHERE user_id = ? AND purpose = ? AND used = 0
-    ORDER BY id DESC LIMIT 1
-  `).get(userId, purpose);
+  const record = await db.get(
+    `SELECT * FROM otp_tokens
+     WHERE user_id = ? AND purpose = ? AND used = 0
+     ORDER BY id DESC LIMIT 1`,
+    [userId, purpose]
+  );
 
   if (!record) {
     return { ok: false, error: 'No active OTP found. Please request a new code.' };
   }
   if (record.attempts >= 5) {
-    db.prepare('UPDATE otp_tokens SET used = 1 WHERE id = ?').run(record.id);
+    await db.run('UPDATE otp_tokens SET used = 1 WHERE id = ?', [record.id]);
     return { ok: false, error: 'Too many invalid attempts. Please request a new OTP.' };
   }
   if (new Date(record.expires_at) < new Date()) {
-    db.prepare('UPDATE otp_tokens SET used = 1 WHERE id = ?').run(record.id);
+    await db.run('UPDATE otp_tokens SET used = 1 WHERE id = ?', [record.id]);
     return { ok: false, error: 'OTP has expired. Please request a new code.' };
   }
 
@@ -333,12 +348,12 @@ function verifyOtpForUser(userId, purpose, otp) {
   const match = submittedBuf.length === expectedBuf.length && crypto.timingSafeEqual(submittedBuf, expectedBuf);
 
   if (!match) {
-    db.prepare('UPDATE otp_tokens SET attempts = attempts + 1 WHERE id = ?').run(record.id);
+    await db.run('UPDATE otp_tokens SET attempts = attempts + 1 WHERE id = ?', [record.id]);
     const left = Math.max(0, 4 - record.attempts);
     return { ok: false, error: `Incorrect OTP. ${left} attempt(s) remaining.` };
   }
 
-  db.prepare('UPDATE otp_tokens SET used = 1 WHERE id = ?').run(record.id);
+  await db.run('UPDATE otp_tokens SET used = 1 WHERE id = ?', [record.id]);
   return { ok: true };
 }
 
@@ -347,14 +362,15 @@ app.post('/api/auth/send-verification-otp', requireAuth, authLimiter, async (req
     return res.json({ message: 'Your college email is already verified.', alreadyVerified: true });
   }
 
-  const recent = db.prepare(`
-    SELECT created_at FROM otp_tokens
-    WHERE user_id = ? AND purpose = 'email_verify'
-    ORDER BY id DESC LIMIT 1
-  `).get(req.user.id);
+  const recent = await db.get(
+    `SELECT created_at FROM otp_tokens
+     WHERE user_id = ? AND purpose = 'email_verify'
+     ORDER BY id DESC LIMIT 1`,
+    [req.user.id]
+  );
 
   if (recent) {
-    const elapsedSec = (Date.now() - new Date(recent.created_at + 'Z').getTime()) / 1000;
+    const elapsedSec = (Date.now() - parseDbTimestampMs(recent.created_at)) / 1000;
     if (!Number.isNaN(elapsedSec) && elapsedSec < 30) {
       return res.status(429).json({
         error: `Please wait ${Math.ceil(30 - elapsedSec)}s before requesting another code.`,
@@ -371,7 +387,7 @@ app.post('/api/auth/send-verification-otp', requireAuth, authLimiter, async (req
     });
   }
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'EMAIL_VERIFICATION_SENT',
@@ -385,24 +401,24 @@ app.post('/api/auth/send-verification-otp', requireAuth, authLimiter, async (req
         ? `Verification OTP sent via email to ${req.user.email}. Check your inbox (and spam folder).`
         : `Verification OTP generated for ${req.user.email} (Local Mailbox mode).`,
     deliveryMode: delivery.mode,
-    localMailboxAvailable: isLocalMailboxEnabled(db),
+    localMailboxAvailable: await isLocalMailboxEnabled(db),
   });
 });
 
-app.post('/api/auth/verify-email', requireAuth, authLimiter, (req, res) => {
+app.post('/api/auth/verify-email', requireAuth, authLimiter, async (req, res) => {
   if (req.user.email_verified) {
     return res.json({ user: sanitizeUser(req.user), message: 'Email already verified.' });
   }
 
-  const check = verifyOtpForUser(req.user.id, 'email_verify', req.body?.otp);
+  const check = await verifyOtpForUser(req.user.id, 'email_verify', req.body?.otp);
   if (!check.ok) {
     return res.status(400).json({ error: check.error });
   }
 
-  db.prepare(`UPDATE users SET email_verified = 1, updated_at = datetime('now') WHERE id = ?`).run(req.user.id);
-  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  await db.run(`UPDATE users SET email_verified = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [req.user.id]);
+  const updated = await db.get('SELECT * FROM users WHERE id = ?', [req.user.id]);
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'EMAIL_VERIFIED',
@@ -419,17 +435,17 @@ app.post('/api/auth/forgot-password', authLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Please enter your College ID or registered email address.' });
   }
 
-  const user = db.prepare('SELECT * FROM users WHERE college_id = ? OR LOWER(email) = ?').get(
+  const user = await db.get('SELECT * FROM users WHERE college_id = ? OR LOWER(email) = ?', [
     identifier.toUpperCase(),
-    identifier.toLowerCase()
-  );
+    identifier.toLowerCase(),
+  ]);
 
-  let deliveryMode = isLocalMailboxEnabled(db) ? 'local_mailbox' : 'smtp';
+  let deliveryMode = (await isLocalMailboxEnabled(db)) ? 'local_mailbox' : 'smtp';
   if (user) {
     try {
       const delivery = await issueOtpForUser(user, 'password_reset');
       deliveryMode = delivery.mode;
-      logAudit(db, {
+      await logAudit(db, {
         userId: user.id,
         collegeId: user.college_id,
         action: 'PASSWORD_RESET_OTP_SENT',
@@ -443,18 +459,17 @@ app.post('/api/auth/forgot-password', authLimiter, async (req, res) => {
     }
   }
 
-  // Generic response prevents account enumeration
   res.json({
     message:
       deliveryMode === 'smtp'
         ? 'If an account matches that College ID or Email, a 6-digit OTP has been sent to your real email inbox.'
         : 'If an account matches that College ID or Email, a 6-digit OTP has been delivered (Local Mailbox mode).',
     deliveryMode,
-    localMailboxAvailable: isLocalMailboxEnabled(db),
+    localMailboxAvailable: await isLocalMailboxEnabled(db),
   });
 });
 
-app.post('/api/auth/reset-password', authLimiter, (req, res) => {
+app.post('/api/auth/reset-password', authLimiter, async (req, res) => {
   const identifier = String(req.body?.identifier || '').trim();
   const otp = String(req.body?.otp || '').trim();
   const newPassword = String(req.body?.new_password || '');
@@ -465,23 +480,23 @@ app.post('/api/auth/reset-password', authLimiter, (req, res) => {
   const passErr = validatePasswordStrength(newPassword);
   if (passErr) return res.status(400).json({ error: passErr });
 
-  const user = db.prepare('SELECT * FROM users WHERE college_id = ? OR LOWER(email) = ?').get(
+  const user = await db.get('SELECT * FROM users WHERE college_id = ? OR LOWER(email) = ?', [
     identifier.toUpperCase(),
-    identifier.toLowerCase()
-  );
+    identifier.toLowerCase(),
+  ]);
   if (!user) {
     return res.status(400).json({ error: 'Invalid OTP or account details.' });
   }
 
-  const check = verifyOtpForUser(user.id, 'password_reset', otp);
+  const check = await verifyOtpForUser(user.id, 'password_reset', otp);
   if (!check.ok) {
     return res.status(400).json({ error: check.error });
   }
 
   const newHash = hashPassword(newPassword);
-  db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(newHash, user.id);
+  await db.run(`UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newHash, user.id]);
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: user.id,
     collegeId: user.college_id,
     action: 'PASSWORD_RESET_COMPLETED',
@@ -492,13 +507,13 @@ app.post('/api/auth/reset-password', authLimiter, (req, res) => {
   res.json({ message: 'Password reset successfully! You can now sign in with your new password.' });
 });
 
-app.get('/api/auth/mailer-status', (_req, res) => {
-  res.json(getMailerStatus(db));
+app.get('/api/auth/mailer-status', async (_req, res) => {
+  res.json(await getMailerStatus(db));
 });
 
-app.get('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), (_req, res) => {
-  const status = getMailerStatus(db);
-  const row = db.prepare('SELECT * FROM smtp_settings WHERE id = 1').get();
+app.get('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), async (_req, res) => {
+  const status = await getMailerStatus(db);
+  const row = await db.get('SELECT * FROM smtp_settings WHERE id = 1');
   res.json({
     status,
     settings: row
@@ -550,14 +565,13 @@ app.put('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), async (req, re
     return res.status(400).json({ error: 'SMTP Host and SMTP Email/Username are required.' });
   }
 
-  const existing = db.prepare('SELECT smtp_pass_enc FROM smtp_settings WHERE id = 1').get();
+  const existing = await db.get('SELECT smtp_pass_enc FROM smtp_settings WHERE id = 1');
   let effectivePass = String(smtp_pass || '');
   let passEnc = existing?.smtp_pass_enc || '';
 
   if (effectivePass) {
     passEnc = encryptSecret(effectivePass);
   } else if (passEnc) {
-    const { decryptSecret } = await import('./security.js');
     effectivePass = decryptSecret(passEnc);
   }
 
@@ -587,23 +601,24 @@ app.put('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), async (req, re
     });
   }
 
-  db.prepare(`
-    INSERT INTO smtp_settings (id, enabled, provider, host, port, secure, smtp_user, smtp_pass_enc, from_name, from_email, updated_at)
-    VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(id) DO UPDATE SET
-      enabled = 1,
-      provider = excluded.provider,
-      host = excluded.host,
-      port = excluded.port,
-      secure = excluded.secure,
-      smtp_user = excluded.smtp_user,
-      smtp_pass_enc = excluded.smtp_pass_enc,
-      from_name = excluded.from_name,
-      from_email = excluded.from_email,
-      updated_at = datetime('now')
-  `).run(provider, cleanHost, numPort, isSecure ? 1 : 0, cleanUser, passEnc, cleanFromName, cleanFromEmail);
+  await db.run(
+    `INSERT INTO smtp_settings (id, enabled, provider, host, port, secure, smtp_user, smtp_pass_enc, from_name, from_email, updated_at)
+     VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(id) DO UPDATE SET
+       enabled = 1,
+       provider = excluded.provider,
+       host = excluded.host,
+       port = excluded.port,
+       secure = excluded.secure,
+       smtp_user = excluded.smtp_user,
+       smtp_pass_enc = excluded.smtp_pass_enc,
+       from_name = excluded.from_name,
+       from_email = excluded.from_email,
+       updated_at = CURRENT_TIMESTAMP`,
+    [provider, cleanHost, numPort, isSecure ? 1 : 0, cleanUser, passEnc, cleanFromName, cleanFromEmail]
+  );
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'SMTP_CONFIGURED',
@@ -615,34 +630,34 @@ app.put('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), async (req, re
     message: test_email
       ? `SMTP verified & saved! Test email sent to ${test_email}.`
       : 'SMTP verified & saved! Real OTP emails are now active.',
-    status: getMailerStatus(db),
+    status: await getMailerStatus(db),
   });
 });
 
-app.delete('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), (req, res) => {
-  db.prepare(`UPDATE smtp_settings SET enabled = 0, updated_at = datetime('now') WHERE id = 1`).run();
-  logAudit(db, {
+app.delete('/api/admin/smtp', requireAuth, requireRole('tpo_admin'), async (req, res) => {
+  await db.run(`UPDATE smtp_settings SET enabled = 0, updated_at = CURRENT_TIMESTAMP WHERE id = 1`);
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'SMTP_DISABLED',
     details: 'Reverted to local mailbox preview mode',
     ipAddress: req.ip,
   });
-  res.json({ message: 'SMTP disabled.', status: getMailerStatus(db) });
+  res.json({ message: 'SMTP disabled.', status: await getMailerStatus(db) });
 });
 
-app.get('/api/dev/mailbox', (req, res) => {
-  if (!isLocalMailboxEnabled(db)) {
+app.get('/api/dev/mailbox', async (req, res) => {
+  if (!(await isLocalMailboxEnabled(db))) {
     return res.status(404).json({ error: 'Local webmail preview is disabled when real SMTP is active.' });
   }
   const emailFilter = String(req.query?.email || '').trim().toLowerCase();
   const messages = emailFilter
-    ? db.prepare('SELECT * FROM mail_outbox WHERE LOWER(to_email) = ? ORDER BY id DESC LIMIT 10').all(emailFilter)
-    : db.prepare('SELECT * FROM mail_outbox ORDER BY id DESC LIMIT 12').all();
+    ? await db.all('SELECT * FROM mail_outbox WHERE LOWER(to_email) = ? ORDER BY id DESC LIMIT 10', [emailFilter])
+    : await db.all('SELECT * FROM mail_outbox ORDER BY id DESC LIMIT 12');
   res.json({ messages });
 });
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', (_req, res) => {
   clearSessionCookie(res);
   res.json({ ok: true });
 });
@@ -651,7 +666,7 @@ app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json({ user: sanitizeUser(req.user) });
 });
 
-app.post('/api/auth/change-password', requireAuth, (req, res) => {
+app.post('/api/auth/change-password', requireAuth, async (req, res) => {
   const { current_password, new_password } = req.body || {};
   if (!verifyPassword(String(current_password || ''), req.user.password_hash)) {
     return res.status(400).json({ error: 'Current password is incorrect.' });
@@ -660,9 +675,9 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
   if (passErr) return res.status(400).json({ error: passErr });
 
   const newHash = hashPassword(new_password);
-  db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(newHash, req.user.id);
+  await db.run(`UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, [newHash, req.user.id]);
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'PASSWORD_CHANGED',
@@ -675,7 +690,7 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
 
 // ======================= PROFILE & RESUME =======================
 
-app.put('/api/profile', requireAuth, (req, res) => {
+app.put('/api/profile', requireAuth, async (req, res) => {
   const { phone = '', skills = [], bio = '', linkedin_url = '', github_url = '', portfolio_url = '' } = req.body || {};
   const cleanSkills = Array.isArray(skills)
     ? skills.map((s) => String(s).trim()).filter(Boolean).slice(0, 20)
@@ -688,25 +703,26 @@ app.put('/api/profile', requireAuth, (req, res) => {
     return val.slice(0, 300);
   };
 
-  db.prepare(`
-    UPDATE users
-    SET phone = ?, skills_json = ?, bio = ?, linkedin_url = ?, github_url = ?, portfolio_url = ?, updated_at = datetime('now')
-    WHERE id = ?
-  `).run(
-    String(phone).trim().slice(0, 30),
-    JSON.stringify(cleanSkills),
-    String(bio).trim().slice(0, 800),
-    sanitizeUrl(linkedin_url),
-    sanitizeUrl(github_url),
-    sanitizeUrl(portfolio_url),
-    req.user.id
+  await db.run(
+    `UPDATE users
+     SET phone = ?, skills_json = ?, bio = ?, linkedin_url = ?, github_url = ?, portfolio_url = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [
+      String(phone).trim().slice(0, 30),
+      JSON.stringify(cleanSkills),
+      String(bio).trim().slice(0, 800),
+      sanitizeUrl(linkedin_url),
+      sanitizeUrl(github_url),
+      sanitizeUrl(portfolio_url),
+      req.user.id,
+    ]
   );
 
-  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  const updated = await db.get('SELECT * FROM users WHERE id = ?', [req.user.id]);
   res.json({ user: sanitizeUser(updated) });
 });
 
-app.post('/api/profile/resume', requireAuth, upload.single('resume'), (req, res) => {
+app.post('/api/profile/resume', requireAuth, upload.single('resume'), async (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'Please select a PDF file to upload.' });
   }
@@ -716,27 +732,39 @@ app.post('/api/profile/resume', requireAuth, upload.single('resume'), (req, res)
 
   const safeExt = '.pdf';
   const storedFilename = `resume_${req.user.id}_${crypto.randomBytes(8).toString('hex')}${safeExt}`;
-  const destPath = path.join(UPLOADS_DIR, storedFilename);
-  fs.writeFileSync(destPath, req.file.buffer);
-
-  // Remove old resume file if present
-  if (req.user.resume_filename) {
-    const oldPath = path.join(UPLOADS_DIR, path.basename(req.user.resume_filename));
-    if (fs.existsSync(oldPath)) {
-      try { fs.unlinkSync(oldPath); } catch { /* ignore */ }
-    }
-  }
-
   const originalName = path.basename(req.file.originalname || 'resume.pdf').replace(/[^\w.\-() ]+/g, '_');
   const nowIso = new Date().toISOString();
 
-  db.prepare(`
-    UPDATE users
-    SET resume_filename = ?, resume_original_name = ?, resume_uploaded_at = ?, updated_at = datetime('now')
-    WHERE id = ?
-  `).run(storedFilename, originalName, nowIso, req.user.id);
+  // Save in database for stateless cloud persistence (Neon/Supabase/Render)
+  await db.run(
+    `INSERT INTO resume_files (user_id, filename, mime_type, file_data, updated_at)
+     VALUES (?, ?, 'application/pdf', ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(user_id) DO UPDATE SET
+       filename = excluded.filename,
+       mime_type = excluded.mime_type,
+       file_data = excluded.file_data,
+       updated_at = CURRENT_TIMESTAMP`,
+    [req.user.id, originalName, req.file.buffer]
+  );
 
-  logAudit(db, {
+  // Also cache locally when filesystem is writable
+  try {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    fs.writeFileSync(path.join(UPLOADS_DIR, storedFilename), req.file.buffer);
+    if (req.user.resume_filename) {
+      const oldPath = path.join(UPLOADS_DIR, path.basename(req.user.resume_filename));
+      if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+    }
+  } catch { /* ignore if read-only container fs */ }
+
+  await db.run(
+    `UPDATE users
+     SET resume_filename = ?, resume_original_name = ?, resume_uploaded_at = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [storedFilename, originalName, nowIso, req.user.id]
+  );
+
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'RESUME_UPLOADED',
@@ -744,19 +772,35 @@ app.post('/api/profile/resume', requireAuth, upload.single('resume'), (req, res)
     ipAddress: req.ip,
   });
 
-  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  const updated = await db.get('SELECT * FROM users WHERE id = ?', [req.user.id]);
   res.json({ user: sanitizeUser(updated), message: 'Resume uploaded successfully.' });
 });
 
-app.get('/api/resumes/:userId', requireAuth, (req, res) => {
+app.get('/api/resumes/:userId', requireAuth, async (req, res) => {
   const targetUserId = parseInt(req.params.userId, 10);
   if (req.user.role !== 'tpo_admin' && req.user.id !== targetUserId) {
     return res.status(403).json({ error: 'Forbidden: you cannot access another student’s resume.' });
   }
-  const targetUser = db.prepare('SELECT id, full_name, resume_filename, resume_original_name FROM users WHERE id = ?').get(targetUserId);
+  const targetUser = await db.get(
+    'SELECT id, full_name, resume_filename, resume_original_name FROM users WHERE id = ?',
+    [targetUserId]
+  );
   if (!targetUser || !targetUser.resume_filename) {
     return res.status(404).json({ error: 'Resume not found for this student.' });
   }
+
+  // Prefer database-stored PDF bytes (persistent across Render restarts)
+  const dbFile = await db.get('SELECT filename, mime_type, file_data FROM resume_files WHERE user_id = ?', [targetUserId]);
+  if (dbFile?.file_data) {
+    res.setHeader('Content-Type', dbFile.mime_type || 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${targetUser.resume_original_name || dbFile.filename || 'resume.pdf'}"`
+    );
+    return res.send(Buffer.from(dbFile.file_data));
+  }
+
+  // Fallback to local uploads folder for legacy local files
   const safeName = path.basename(targetUser.resume_filename);
   const filePath = path.join(UPLOADS_DIR, safeName);
   if (!fs.existsSync(filePath)) {
@@ -769,18 +813,19 @@ app.get('/api/resumes/:userId', requireAuth, (req, res) => {
 
 // ======================= DASHBOARD SUMMARY =======================
 
-app.get('/api/dashboard/summary', requireAuth, (req, res) => {
-  const drives = db.prepare('SELECT * FROM drives ORDER BY drive_date ASC').all();
-  const announcements = db.prepare('SELECT * FROM announcements ORDER BY is_pinned DESC, created_at DESC LIMIT 6').all();
+app.get('/api/dashboard/summary', requireAuth, async (req, res) => {
+  const drives = await db.all('SELECT * FROM drives ORDER BY drive_date ASC');
+  const announcements = await db.all('SELECT * FROM announcements ORDER BY is_pinned DESC, created_at DESC LIMIT 6');
 
   if (req.user.role === 'student') {
-    const myApps = db.prepare(`
-      SELECT a.*, d.company_name, d.role_title, d.ctc_lpa, d.tier, d.drive_date, d.company_logo_color
-      FROM applications a
-      JOIN drives d ON d.id = a.drive_id
-      WHERE a.student_id = ?
-      ORDER BY a.updated_at DESC
-    `).all(req.user.id);
+    const myApps = await db.all(
+      `SELECT a.*, d.company_name, d.role_title, d.ctc_lpa, d.tier, d.drive_date, d.company_logo_color
+       FROM applications a
+       JOIN drives d ON d.id = a.drive_id
+       WHERE a.student_id = ?
+       ORDER BY a.updated_at DESC`,
+      [req.user.id]
+    );
 
     const openDrives = drives.filter((d) => d.status === 'Open');
     const eligibleOpenDrives = openDrives.filter((d) => evaluateEligibility(req.user, d).eligible);
@@ -789,17 +834,16 @@ app.get('/api/dashboard/summary', requireAuth, (req, res) => {
       ['Shortlisted', 'Online Assessment', 'Technical Interview', 'HR Round', 'Selected'].includes(a.status)
     );
 
-    // Upcoming events: PPTs & scheduled interview rounds
     const upcomingEvents = [];
-    for (const app of activeApps) {
-      if (app.next_round_datetime) {
+    for (const appItem of activeApps) {
+      if (appItem.next_round_datetime) {
         upcomingEvents.push({
-          id: `app-${app.id}`,
-          title: `${app.company_name} — ${app.current_round}`,
-          subtitle: app.next_round_venue || 'Check portal',
-          datetime: app.next_round_datetime,
+          id: `app-${appItem.id}`,
+          title: `${appItem.company_name} — ${appItem.current_round}`,
+          subtitle: appItem.next_round_venue || 'Check portal',
+          datetime: appItem.next_round_datetime,
           kind: 'Interview / Round',
-          status: app.status,
+          status: appItem.status,
         });
       }
     }
@@ -832,15 +876,13 @@ app.get('/api/dashboard/summary', requireAuth, (req, res) => {
     });
   }
 
-  // TPO Admin analytics
-  const students = db.prepare(`SELECT * FROM users WHERE role = 'student'`).all();
+  const students = await db.all(`SELECT * FROM users WHERE role = 'student'`);
   const placedStudents = students.filter((s) => s.placement_status === 'Placed' || s.placement_status === 'Dream Placed');
-  const applications = db.prepare('SELECT * FROM applications').all();
+  const applications = await db.all('SELECT * FROM applications');
   const ctcValues = placedStudents.map((s) => Number(s.placed_ctc)).filter((n) => n > 0);
   const highestCtc = ctcValues.length ? Math.max(...ctcValues) : Math.max(...drives.map((d) => Number(d.ctc_lpa)), 0);
   const avgCtc = ctcValues.length ? +(ctcValues.reduce((a, b) => a + b, 0) / ctcValues.length).toFixed(2) : 0;
 
-  // Branch breakdown
   const branchMap = {};
   for (const s of students) {
     if (!branchMap[s.department]) {
@@ -877,22 +919,22 @@ app.get('/api/dashboard/summary', requireAuth, (req, res) => {
 
 // ======================= DRIVES ROUTES =======================
 
-app.get('/api/drives', requireAuth, (req, res) => {
-  const drives = db.prepare(`
+app.get('/api/drives', requireAuth, async (req, res) => {
+  const drives = await db.all(`
     SELECT * FROM drives
     ORDER BY
       CASE status WHEN 'Open' THEN 1 WHEN 'Upcoming' THEN 2 ELSE 3 END,
       ctc_lpa DESC
-  `).all();
+  `);
 
-  const countRows = db.prepare(`
+  const countRows = await db.all(`
     SELECT drive_id, COUNT(*) AS cnt FROM applications WHERE status != 'Withdrawn' GROUP BY drive_id
-  `).all();
-  const countMap = Object.fromEntries(countRows.map((r) => [r.drive_id, r.cnt]));
+  `);
+  const countMap = Object.fromEntries(countRows.map((r) => [r.drive_id, Number(r.cnt)]));
 
   let myAppMap = {};
   if (req.user.role === 'student') {
-    const myApps = db.prepare('SELECT * FROM applications WHERE student_id = ?').all(req.user.id);
+    const myApps = await db.all('SELECT * FROM applications WHERE student_id = ?', [req.user.id]);
     myAppMap = Object.fromEntries(myApps.map((a) => [a.drive_id, a]));
   }
 
@@ -902,19 +944,22 @@ app.get('/api/drives', requireAuth, (req, res) => {
   res.json({ drives: enriched });
 });
 
-app.get('/api/drives/:id', requireAuth, (req, res) => {
-  const drive = db.prepare('SELECT * FROM drives WHERE id = ?').get(req.params.id);
+app.get('/api/drives/:id', requireAuth, async (req, res) => {
+  const drive = await db.get('SELECT * FROM drives WHERE id = ?', [req.params.id]);
   if (!drive) return res.status(404).json({ error: 'Drive not found.' });
 
-  const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM applications WHERE drive_id = ? AND status != 'Withdrawn'`).get(drive.id);
+  const countRow = await db.get(
+    `SELECT COUNT(*) AS cnt FROM applications WHERE drive_id = ? AND status != 'Withdrawn'`,
+    [drive.id]
+  );
   const myApp = req.user.role === 'student'
-    ? db.prepare('SELECT * FROM applications WHERE drive_id = ? AND student_id = ?').get(drive.id, req.user.id)
+    ? await db.get('SELECT * FROM applications WHERE drive_id = ? AND student_id = ?', [drive.id, req.user.id])
     : null;
 
-  res.json({ drive: formatDriveRow(drive, req.user, myApp, countRow.cnt) });
+  res.json({ drive: formatDriveRow(drive, req.user, myApp, countRow?.cnt || 0) });
 });
 
-app.post('/api/drives', requireAuth, requireRole('tpo_admin'), (req, res) => {
+app.post('/api/drives', requireAuth, requireRole('tpo_admin'), async (req, res) => {
   const body = req.body || {};
   const requiredFields = ['company_name', 'industry', 'role_title', 'job_type', 'tier', 'ctc_lpa', 'location', 'description', 'drive_date', 'application_deadline'];
   for (const f of requiredFields) {
@@ -932,8 +977,8 @@ app.post('/api/drives', requireAuth, requireRole('tpo_admin'), (req, res) => {
     ? body.selection_rounds
     : ['Resume Screening', 'Online Assessment', 'Technical Interview', 'HR Round'];
 
-  const result = db.prepare(`
-    INSERT INTO drives (
+  const result = await db.run(
+    `INSERT INTO drives (
       company_name, company_logo_color, company_website, industry, role_title,
       job_type, tier, ctc_lpa, ctc_breakdown, stipend_monthly, location, work_mode,
       openings, bond_months, bond_details, description, responsibilities_json,
@@ -941,64 +986,64 @@ app.post('/api/drives', requireAuth, requireRole('tpo_admin'), (req, res) => {
       max_active_backlogs, allow_backlog_history, allowed_branches_json, eligible_batch,
       allow_already_placed, ppt_datetime, ppt_venue, drive_date, application_deadline,
       status, created_by
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    String(body.company_name).trim(),
-    String(body.company_logo_color || '#2563eb'),
-    String(body.company_website || '').trim(),
-    String(body.industry).trim(),
-    String(body.role_title).trim(),
-    body.job_type,
-    body.tier,
-    Number(body.ctc_lpa),
-    String(body.ctc_breakdown || `CTC ${body.ctc_lpa} LPA`),
-    Number(body.stipend_monthly || 0),
-    String(body.location).trim(),
-    body.work_mode || 'On-site',
-    Math.max(1, parseInt(body.openings, 10) || 1),
-    Math.max(0, parseInt(body.bond_months, 10) || 0),
-    String(body.bond_details || 'No service bond'),
-    String(body.description).trim(),
-    JSON.stringify(responsibilities),
-    JSON.stringify(skills),
-    JSON.stringify(rounds),
-    Number(body.min_cgpa ?? 6.0),
-    Number(body.min_tenth ?? 60.0),
-    Number(body.min_twelfth ?? 60.0),
-    Math.max(0, parseInt(body.max_active_backlogs, 10) || 0),
-    body.allow_backlog_history ? 1 : 0,
-    JSON.stringify(allowedBranches),
-    parseInt(body.eligible_batch, 10) || 2027,
-    body.allow_already_placed ? 1 : 0,
-    String(body.ppt_datetime || ''),
-    String(body.ppt_venue || ''),
-    String(body.drive_date),
-    String(body.application_deadline),
-    body.status || 'Open',
-    req.user.id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      String(body.company_name).trim(),
+      String(body.company_logo_color || '#2563eb'),
+      String(body.company_website || '').trim(),
+      String(body.industry).trim(),
+      String(body.role_title).trim(),
+      body.job_type,
+      body.tier,
+      Number(body.ctc_lpa),
+      String(body.ctc_breakdown || `CTC ${body.ctc_lpa} LPA`),
+      Number(body.stipend_monthly || 0),
+      String(body.location).trim(),
+      body.work_mode || 'On-site',
+      Math.max(1, parseInt(body.openings, 10) || 1),
+      Math.max(0, parseInt(body.bond_months, 10) || 0),
+      String(body.bond_details || 'No service bond'),
+      String(body.description).trim(),
+      JSON.stringify(responsibilities),
+      JSON.stringify(skills),
+      JSON.stringify(rounds),
+      Number(body.min_cgpa ?? 6.0),
+      Number(body.min_tenth ?? 60.0),
+      Number(body.min_twelfth ?? 60.0),
+      Math.max(0, parseInt(body.max_active_backlogs, 10) || 0),
+      body.allow_backlog_history ? 1 : 0,
+      JSON.stringify(allowedBranches),
+      parseInt(body.eligible_batch, 10) || 2027,
+      body.allow_already_placed ? 1 : 0,
+      String(body.ppt_datetime || ''),
+      String(body.ppt_venue || ''),
+      String(body.drive_date),
+      String(body.application_deadline),
+      body.status || 'Open',
+      req.user.id,
+    ]
   );
 
-  const created = db.prepare('SELECT * FROM drives WHERE id = ?').get(result.lastInsertRowid);
+  const created = await db.get('SELECT * FROM drives WHERE id = ?', [result.lastInsertRowid]);
 
-  // Notify eligible students when a drive is published as Open
   if (created.status === 'Open') {
-    const students = db.prepare(`SELECT * FROM users WHERE role = 'student'`).all();
-    const insertNotif = db.prepare(`
-      INSERT INTO notifications (user_id, title, message, type, link_tab)
-      VALUES (?, ?, ?, 'info', 'drives')
-    `);
+    const students = await db.all(`SELECT * FROM users WHERE role = 'student'`);
     for (const s of students) {
       if (evaluateEligibility(s, created).eligible) {
-        insertNotif.run(
-          s.id,
-          `New Eligible Drive: ${created.company_name}`,
-          `${created.role_title} (${created.ctc_lpa} LPA) is open for applications.`
+        await db.run(
+          `INSERT INTO notifications (user_id, title, message, type, link_tab)
+           VALUES (?, ?, ?, 'info', 'drives')`,
+          [
+            s.id,
+            `New Eligible Drive: ${created.company_name}`,
+            `${created.role_title} (${created.ctc_lpa} LPA) is open for applications.`,
+          ]
         );
       }
     }
   }
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'DRIVE_CREATED',
@@ -1009,16 +1054,16 @@ app.post('/api/drives', requireAuth, requireRole('tpo_admin'), (req, res) => {
   res.status(201).json({ drive: formatDriveRow(created, req.user, null, 0) });
 });
 
-app.patch('/api/drives/:id/status', requireAuth, requireRole('tpo_admin'), (req, res) => {
+app.patch('/api/drives/:id/status', requireAuth, requireRole('tpo_admin'), async (req, res) => {
   const { status } = req.body || {};
   if (!['Open', 'Upcoming', 'Closed'].includes(status)) {
     return res.status(400).json({ error: 'Invalid drive status.' });
   }
-  const drive = db.prepare('SELECT * FROM drives WHERE id = ?').get(req.params.id);
+  const drive = await db.get('SELECT * FROM drives WHERE id = ?', [req.params.id]);
   if (!drive) return res.status(404).json({ error: 'Drive not found.' });
 
-  db.prepare('UPDATE drives SET status = ? WHERE id = ?').run(status, drive.id);
-  logAudit(db, {
+  await db.run('UPDATE drives SET status = ? WHERE id = ?', [status, drive.id]);
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'DRIVE_STATUS_UPDATED',
@@ -1026,15 +1071,15 @@ app.patch('/api/drives/:id/status', requireAuth, requireRole('tpo_admin'), (req,
     ipAddress: req.ip,
   });
 
-  const updated = db.prepare('SELECT * FROM drives WHERE id = ?').get(drive.id);
+  const updated = await db.get('SELECT * FROM drives WHERE id = ?', [drive.id]);
   res.json({ drive: formatDriveRow(updated, req.user, null, 0) });
 });
 
 // ======================= APPLICATIONS ROUTES =======================
 
-app.get('/api/applications/mine', requireAuth, requireRole('student'), (req, res) => {
-  const apps = db.prepare(`
-    SELECT
+app.get('/api/applications/mine', requireAuth, requireRole('student'), async (req, res) => {
+  const apps = await db.all(
+    `SELECT
       a.*,
       d.company_name, d.company_logo_color, d.role_title, d.job_type, d.tier,
       d.ctc_lpa, d.location, d.work_mode, d.drive_date, d.application_deadline,
@@ -1042,8 +1087,9 @@ app.get('/api/applications/mine', requireAuth, requireRole('student'), (req, res
     FROM applications a
     JOIN drives d ON d.id = a.drive_id
     WHERE a.student_id = ?
-    ORDER BY a.updated_at DESC
-  `).all(req.user.id);
+    ORDER BY a.updated_at DESC`,
+    [req.user.id]
+  );
 
   const formatted = apps.map((a) => ({
     ...a,
@@ -1052,7 +1098,7 @@ app.get('/api/applications/mine', requireAuth, requireRole('student'), (req, res
   res.json({ applications: formatted });
 });
 
-app.post('/api/applications', requireAuth, requireRole('student'), (req, res) => {
+app.post('/api/applications', requireAuth, requireRole('student'), async (req, res) => {
   const driveId = parseInt(req.body?.drive_id, 10);
   const coverNote = String(req.body?.cover_note || '').trim().slice(0, 1000);
   const confirmedTerms = Boolean(req.body?.confirmed_terms);
@@ -1062,7 +1108,7 @@ app.post('/api/applications', requireAuth, requireRole('student'), (req, res) =>
     return res.status(400).json({ error: 'You must confirm placement policy & drive terms before applying.' });
   }
 
-  const drive = db.prepare('SELECT * FROM drives WHERE id = ?').get(driveId);
+  const drive = await db.get('SELECT * FROM drives WHERE id = ?', [driveId]);
   if (!drive) return res.status(404).json({ error: 'Campus drive not found.' });
 
   if (!req.user.email_verified) {
@@ -1075,10 +1121,9 @@ app.post('/api/applications', requireAuth, requireRole('student'), (req, res) =>
     return res.status(400).json({ error: 'Please upload your PDF resume in My Profile before applying.' });
   }
 
-  // Strict server-side eligibility check (cannot be bypassed by client)
   const eligibility = evaluateEligibility(req.user, drive);
   if (!eligibility.eligible) {
-    logAudit(db, {
+    await logAudit(db, {
       userId: req.user.id,
       collegeId: req.user.college_id,
       action: 'INELIGIBLE_APPLY_BLOCKED',
@@ -1091,38 +1136,44 @@ app.post('/api/applications', requireAuth, requireRole('student'), (req, res) =>
     });
   }
 
-  const existing = db.prepare('SELECT * FROM applications WHERE drive_id = ? AND student_id = ?').get(drive.id, req.user.id);
+  const existing = await db.get('SELECT * FROM applications WHERE drive_id = ? AND student_id = ?', [
+    drive.id,
+    req.user.id,
+  ]);
   if (existing && existing.status !== 'Withdrawn') {
     return res.status(409).json({ error: 'You have already applied to this campus drive.' });
   }
 
   let appId;
   if (existing && existing.status === 'Withdrawn') {
-    db.prepare(`
-      UPDATE applications
-      SET status = 'Applied', cover_note = ?, resume_snapshot_name = ?, current_round = 'Application Submitted',
-          applied_at = datetime('now'), updated_at = datetime('now')
-      WHERE id = ?
-    `).run(coverNote, req.user.resume_original_name, existing.id);
+    await db.run(
+      `UPDATE applications
+       SET status = 'Applied', cover_note = ?, resume_snapshot_name = ?, current_round = 'Application Submitted',
+           applied_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [coverNote, req.user.resume_original_name, existing.id]
+    );
     appId = existing.id;
   } else {
-    const insertRes = db.prepare(`
-      INSERT INTO applications (drive_id, student_id, status, cover_note, resume_snapshot_name, current_round)
-      VALUES (?, ?, 'Applied', ?, ?, 'Application Submitted')
-    `).run(drive.id, req.user.id, coverNote, req.user.resume_original_name);
+    const insertRes = await db.run(
+      `INSERT INTO applications (drive_id, student_id, status, cover_note, resume_snapshot_name, current_round)
+       VALUES (?, ?, 'Applied', ?, ?, 'Application Submitted')`,
+      [drive.id, req.user.id, coverNote, req.user.resume_original_name]
+    );
     appId = insertRes.lastInsertRowid;
   }
 
-  db.prepare(`
-    INSERT INTO notifications (user_id, title, message, type, link_tab)
-    VALUES (?, ?, ?, 'success', 'applications')
-  `).run(
-    req.user.id,
-    `Application Submitted: ${drive.company_name}`,
-    `Your application for ${drive.role_title} has been locked with resume "${req.user.resume_original_name}".`
+  await db.run(
+    `INSERT INTO notifications (user_id, title, message, type, link_tab)
+     VALUES (?, ?, ?, 'success', 'applications')`,
+    [
+      req.user.id,
+      `Application Submitted: ${drive.company_name}`,
+      `Your application for ${drive.role_title} has been locked with resume "${req.user.resume_original_name}".`,
+    ]
   );
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'APPLICATION_SUBMITTED',
@@ -1130,16 +1181,17 @@ app.post('/api/applications', requireAuth, requireRole('student'), (req, res) =>
     ipAddress: req.ip,
   });
 
-  const created = db.prepare('SELECT * FROM applications WHERE id = ?').get(appId);
+  const created = await db.get('SELECT * FROM applications WHERE id = ?', [appId]);
   res.status(201).json({ application: created, message: 'Application submitted successfully!' });
 });
 
-app.post('/api/applications/:id/withdraw', requireAuth, requireRole('student'), (req, res) => {
-  const appRow = db.prepare(`
-    SELECT a.*, d.company_name, d.application_deadline
-    FROM applications a JOIN drives d ON d.id = a.drive_id
-    WHERE a.id = ? AND a.student_id = ?
-  `).get(req.params.id, req.user.id);
+app.post('/api/applications/:id/withdraw', requireAuth, requireRole('student'), async (req, res) => {
+  const appRow = await db.get(
+    `SELECT a.*, d.company_name, d.application_deadline
+     FROM applications a JOIN drives d ON d.id = a.drive_id
+     WHERE a.id = ? AND a.student_id = ?`,
+    [req.params.id, req.user.id]
+  );
 
   if (!appRow) return res.status(404).json({ error: 'Application not found.' });
   if (appRow.status !== 'Applied') {
@@ -1149,9 +1201,12 @@ app.post('/api/applications/:id/withdraw', requireAuth, requireRole('student'), 
     return res.status(400).json({ error: 'Application deadline has passed; withdrawal is closed.' });
   }
 
-  db.prepare(`UPDATE applications SET status = 'Withdrawn', current_round = 'Withdrawn by Student', updated_at = datetime('now') WHERE id = ?`).run(appRow.id);
+  await db.run(
+    `UPDATE applications SET status = 'Withdrawn', current_round = 'Withdrawn by Student', updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+    [appRow.id]
+  );
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'APPLICATION_WITHDRAWN',
@@ -1164,12 +1219,12 @@ app.post('/api/applications/:id/withdraw', requireAuth, requireRole('student'), 
 
 // ======================= ADMIN APPLICANT & STUDENT MANAGEMENT =======================
 
-app.get('/api/admin/drives/:driveId/applicants', requireAuth, requireRole('tpo_admin'), (req, res) => {
-  const drive = db.prepare('SELECT * FROM drives WHERE id = ?').get(req.params.driveId);
+app.get('/api/admin/drives/:driveId/applicants', requireAuth, requireRole('tpo_admin'), async (req, res) => {
+  const drive = await db.get('SELECT * FROM drives WHERE id = ?', [req.params.driveId]);
   if (!drive) return res.status(404).json({ error: 'Drive not found.' });
 
-  const applicants = db.prepare(`
-    SELECT
+  const applicants = await db.all(
+    `SELECT
       a.*,
       u.college_id, u.full_name, u.email, u.phone, u.department, u.batch_year,
       u.cgpa, u.tenth_pct, u.twelfth_pct, u.active_backlogs, u.placement_status,
@@ -1177,8 +1232,9 @@ app.get('/api/admin/drives/:driveId/applicants', requireAuth, requireRole('tpo_a
     FROM applications a
     JOIN users u ON u.id = a.student_id
     WHERE a.drive_id = ?
-    ORDER BY a.applied_at DESC
-  `).all(drive.id);
+    ORDER BY a.applied_at DESC`,
+    [drive.id]
+  );
 
   res.json({
     drive: formatDriveRow(drive),
@@ -1191,7 +1247,7 @@ app.get('/api/admin/drives/:driveId/applicants', requireAuth, requireRole('tpo_a
   });
 });
 
-app.patch('/api/admin/applications/:id', requireAuth, requireRole('tpo_admin'), (req, res) => {
+app.patch('/api/admin/applications/:id', requireAuth, requireRole('tpo_admin'), async (req, res) => {
   const allowedStatuses = ['Applied', 'Shortlisted', 'Online Assessment', 'Technical Interview', 'HR Round', 'Selected', 'Rejected'];
   const { status, current_round, next_round_datetime = '', next_round_venue = '', tpo_remarks = '' } = req.body || {};
 
@@ -1199,52 +1255,55 @@ app.patch('/api/admin/applications/:id', requireAuth, requireRole('tpo_admin'), 
     return res.status(400).json({ error: 'Invalid application status.' });
   }
 
-  const appRow = db.prepare(`
-    SELECT a.*, d.company_name, d.role_title, d.ctc_lpa, d.tier, u.college_id AS student_college_id, u.full_name AS student_name
-    FROM applications a
-    JOIN drives d ON d.id = a.drive_id
-    JOIN users u ON u.id = a.student_id
-    WHERE a.id = ?
-  `).get(req.params.id);
+  const appRow = await db.get(
+    `SELECT a.*, d.company_name, d.role_title, d.ctc_lpa, d.tier, u.college_id AS student_college_id, u.full_name AS student_name
+     FROM applications a
+     JOIN drives d ON d.id = a.drive_id
+     JOIN users u ON u.id = a.student_id
+     WHERE a.id = ?`,
+    [req.params.id]
+  );
 
   if (!appRow) return res.status(404).json({ error: 'Application not found.' });
 
-  db.prepare(`
-    UPDATE applications
-    SET status = ?, current_round = ?, next_round_datetime = ?, next_round_venue = ?, tpo_remarks = ?, updated_at = datetime('now')
-    WHERE id = ?
-  `).run(
-    status,
-    String(current_round || status).trim(),
-    String(next_round_datetime).trim(),
-    String(next_round_venue).trim(),
-    String(tpo_remarks).trim(),
-    appRow.id
+  await db.run(
+    `UPDATE applications
+     SET status = ?, current_round = ?, next_round_datetime = ?, next_round_venue = ?, tpo_remarks = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [
+      status,
+      String(current_round || status).trim(),
+      String(next_round_datetime).trim(),
+      String(next_round_venue).trim(),
+      String(tpo_remarks).trim(),
+      appRow.id,
+    ]
   );
 
-  // If selected, update student's official placement record
   if (status === 'Selected') {
     const newPlacement = appRow.tier === 'Super Dream' || appRow.tier === 'Dream' ? 'Dream Placed' : 'Placed';
-    db.prepare(`
-      UPDATE users
-      SET placement_status = ?, placed_company = ?, placed_ctc = ?, updated_at = datetime('now')
-      WHERE id = ?
-    `).run(newPlacement, appRow.company_name, appRow.ctc_lpa, appRow.student_id);
+    await db.run(
+      `UPDATE users
+       SET placement_status = ?, placed_company = ?, placed_ctc = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [newPlacement, appRow.company_name, appRow.ctc_lpa, appRow.student_id]
+    );
   }
 
-  db.prepare(`
-    INSERT INTO notifications (user_id, title, message, type, link_tab)
-    VALUES (?, ?, ?, ?, 'applications')
-  `).run(
-    appRow.student_id,
-    `${appRow.company_name}: Status Updated to ${status}`,
-    tpo_remarks
-      ? `${current_round || status} — ${tpo_remarks}`
-      : `Your application for ${appRow.role_title} moved to "${current_round || status}".`,
-    status === 'Selected' ? 'success' : status === 'Rejected' ? 'warning' : 'info'
+  await db.run(
+    `INSERT INTO notifications (user_id, title, message, type, link_tab)
+     VALUES (?, ?, ?, ?, 'applications')`,
+    [
+      appRow.student_id,
+      `${appRow.company_name}: Status Updated to ${status}`,
+      tpo_remarks
+        ? `${current_round || status} — ${tpo_remarks}`
+        : `Your application for ${appRow.role_title} moved to "${current_round || status}".`,
+      status === 'Selected' ? 'success' : status === 'Rejected' ? 'warning' : 'info',
+    ]
   );
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'APPLICATION_STAGE_UPDATED',
@@ -1252,22 +1311,23 @@ app.patch('/api/admin/applications/:id', requireAuth, requireRole('tpo_admin'), 
     ipAddress: req.ip,
   });
 
-  const updated = db.prepare('SELECT * FROM applications WHERE id = ?').get(appRow.id);
+  const updated = await db.get('SELECT * FROM applications WHERE id = ?', [appRow.id]);
   res.json({ application: updated });
 });
 
-app.get('/api/admin/drives/:driveId/export', requireAuth, requireRole('tpo_admin'), (req, res) => {
-  const drive = db.prepare('SELECT * FROM drives WHERE id = ?').get(req.params.driveId);
+app.get('/api/admin/drives/:driveId/export', requireAuth, requireRole('tpo_admin'), async (req, res) => {
+  const drive = await db.get('SELECT * FROM drives WHERE id = ?', [req.params.driveId]);
   if (!drive) return res.status(404).json({ error: 'Drive not found.' });
 
-  const rows = db.prepare(`
-    SELECT u.college_id, u.full_name, u.email, u.phone, u.department, u.batch_year,
-           u.cgpa, u.tenth_pct, u.twelfth_pct, u.active_backlogs, a.status, a.current_round, a.applied_at
-    FROM applications a
-    JOIN users u ON u.id = a.student_id
-    WHERE a.drive_id = ? AND a.status != 'Withdrawn'
-    ORDER BY u.cgpa DESC
-  `).all(drive.id);
+  const rows = await db.all(
+    `SELECT u.college_id, u.full_name, u.email, u.phone, u.department, u.batch_year,
+            u.cgpa, u.tenth_pct, u.twelfth_pct, u.active_backlogs, a.status, a.current_round, a.applied_at
+     FROM applications a
+     JOIN users u ON u.id = a.student_id
+     WHERE a.drive_id = ? AND a.status != 'Withdrawn'
+     ORDER BY u.cgpa DESC`,
+    [drive.id]
+  );
 
   const headers = ['College ID', 'Full Name', 'Email', 'Phone', 'Branch', 'Batch', 'CGPA', '10th %', '12th %', 'Active Backlogs', 'Stage', 'Current Round', 'Applied At'];
   const csvLines = [
@@ -1285,13 +1345,13 @@ app.get('/api/admin/drives/:driveId/export', requireAuth, requireRole('tpo_admin
   res.send(csvLines.join('\n'));
 });
 
-app.get('/api/admin/students', requireAuth, requireRole('tpo_admin'), (req, res) => {
-  const students = db.prepare(`SELECT * FROM users WHERE role = 'student' ORDER BY college_id ASC`).all();
+app.get('/api/admin/students', requireAuth, requireRole('tpo_admin'), async (_req, res) => {
+  const students = await db.all(`SELECT * FROM users WHERE role = 'student' ORDER BY college_id ASC`);
   res.json({ students: students.map(sanitizeUser) });
 });
 
-app.patch('/api/admin/students/:id', requireAuth, requireRole('tpo_admin'), (req, res) => {
-  const student = db.prepare(`SELECT * FROM users WHERE id = ? AND role = 'student'`).get(req.params.id);
+app.patch('/api/admin/students/:id', requireAuth, requireRole('tpo_admin'), async (req, res) => {
+  const student = await db.get(`SELECT * FROM users WHERE id = ? AND role = 'student'`, [req.params.id]);
   if (!student) return res.status(404).json({ error: 'Student not found.' });
 
   const { cgpa, active_backlogs, is_verified, placement_status, placed_company = '', placed_ctc = 0 } = req.body || {};
@@ -1301,13 +1361,14 @@ app.patch('/api/admin/students/:id', requireAuth, requireRole('tpo_admin'), (req
   const nextVerified = is_verified !== undefined ? (is_verified ? 1 : 0) : student.is_verified;
   const nextPlacement = placement_status || student.placement_status;
 
-  db.prepare(`
-    UPDATE users
-    SET cgpa = ?, active_backlogs = ?, is_verified = ?, placement_status = ?, placed_company = ?, placed_ctc = ?, updated_at = datetime('now')
-    WHERE id = ?
-  `).run(nextCgpa, nextBacklogs, nextVerified, nextPlacement, String(placed_company), Number(placed_ctc) || 0, student.id);
+  await db.run(
+    `UPDATE users
+     SET cgpa = ?, active_backlogs = ?, is_verified = ?, placement_status = ?, placed_company = ?, placed_ctc = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [nextCgpa, nextBacklogs, nextVerified, nextPlacement, String(placed_company), Number(placed_ctc) || 0, student.id]
+  );
 
-  logAudit(db, {
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'STUDENT_RECORD_VERIFIED',
@@ -1315,29 +1376,30 @@ app.patch('/api/admin/students/:id', requireAuth, requireRole('tpo_admin'), (req
     ipAddress: req.ip,
   });
 
-  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(student.id);
+  const updated = await db.get('SELECT * FROM users WHERE id = ?', [student.id]);
   res.json({ student: sanitizeUser(updated) });
 });
 
 // ======================= ANNOUNCEMENTS, NOTIFICATIONS & AUDIT =======================
 
-app.get('/api/announcements', requireAuth, (req, res) => {
-  const rows = db.prepare('SELECT * FROM announcements ORDER BY is_pinned DESC, created_at DESC').all();
+app.get('/api/announcements', requireAuth, async (_req, res) => {
+  const rows = await db.all('SELECT * FROM announcements ORDER BY is_pinned DESC, created_at DESC');
   res.json({ announcements: rows });
 });
 
-app.post('/api/announcements', requireAuth, requireRole('tpo_admin'), (req, res) => {
+app.post('/api/announcements', requireAuth, requireRole('tpo_admin'), async (req, res) => {
   const { title, content, category = 'Drive Alert', target_branch = 'ALL', is_pinned = false } = req.body || {};
   if (!title || !content) {
     return res.status(400).json({ error: 'Title and content are required.' });
   }
-  const result = db.prepare(`
-    INSERT INTO announcements (title, content, category, target_branch, is_pinned, created_by_name)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(String(title).trim(), String(content).trim(), category, String(target_branch).trim(), is_pinned ? 1 : 0, req.user.full_name);
+  const result = await db.run(
+    `INSERT INTO announcements (title, content, category, target_branch, is_pinned, created_by_name)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [String(title).trim(), String(content).trim(), category, String(target_branch).trim(), is_pinned ? 1 : 0, req.user.full_name]
+  );
 
-  const created = db.prepare('SELECT * FROM announcements WHERE id = ?').get(result.lastInsertRowid);
-  logAudit(db, {
+  const created = await db.get('SELECT * FROM announcements WHERE id = ?', [result.lastInsertRowid]);
+  await logAudit(db, {
     userId: req.user.id,
     collegeId: req.user.college_id,
     action: 'ANNOUNCEMENT_PUBLISHED',
@@ -1348,33 +1410,37 @@ app.post('/api/announcements', requireAuth, requireRole('tpo_admin'), (req, res)
   res.status(201).json({ announcement: created });
 });
 
-app.delete('/api/announcements/:id', requireAuth, requireRole('tpo_admin'), (req, res) => {
-  db.prepare('DELETE FROM announcements WHERE id = ?').run(req.params.id);
+app.delete('/api/announcements/:id', requireAuth, requireRole('tpo_admin'), async (req, res) => {
+  await db.run('DELETE FROM announcements WHERE id = ?', [req.params.id]);
   res.json({ ok: true });
 });
 
-app.get('/api/notifications', requireAuth, (req, res) => {
-  const rows = db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30').all(req.user.id);
+app.get('/api/notifications', requireAuth, async (req, res) => {
+  const rows = await db.all('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30', [req.user.id]);
   res.json({ notifications: rows });
 });
 
-app.post('/api/notifications/read-all', requireAuth, (req, res) => {
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user.id);
+app.post('/api/notifications/read-all', requireAuth, async (req, res) => {
+  await db.run('UPDATE notifications SET is_read = 1 WHERE user_id = ?', [req.user.id]);
   res.json({ ok: true });
 });
 
-app.patch('/api/notifications/:id/read', requireAuth, (req, res) => {
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+app.patch('/api/notifications/:id/read', requireAuth, async (req, res) => {
+  await db.run('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
   res.json({ ok: true });
 });
 
-app.get('/api/admin/audit-logs', requireAuth, requireRole('tpo_admin'), (req, res) => {
-  const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100').all();
+app.get('/api/admin/audit-logs', requireAuth, requireRole('tpo_admin'), async (_req, res) => {
+  const logs = await db.all('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100');
   res.json({ logs });
 });
 
-app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'CampusHire Placement Portal API' });
+app.get('/api/health', async (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'CampusHire Placement Portal API',
+    database: db.dialect,
+  });
 });
 
 // Serve built frontend in production if present

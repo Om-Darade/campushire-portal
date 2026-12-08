@@ -132,12 +132,13 @@ export function extractToken(req) {
   return null;
 }
 
-export function logAudit(db, { userId = null, collegeId = null, action, details = '', ipAddress = '' }) {
+export async function logAudit(db, { userId = null, collegeId = null, action, details = '', ipAddress = '' }) {
   try {
-    db.prepare(`
-      INSERT INTO audit_logs (user_id, college_id, action, details, ip_address)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(userId, collegeId, action, details, ipAddress);
+    await db.run(
+      `INSERT INTO audit_logs (user_id, college_id, action, details, ip_address)
+       VALUES (?, ?, ?, ?, ?)`,
+      [userId, collegeId, action, details, ipAddress]
+    );
   } catch (err) {
     console.error('Audit log failure:', err.message);
   }

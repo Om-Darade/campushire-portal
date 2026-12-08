@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { api, formatDateTime } from './api';
 import { AuthPage } from './components/AuthPage';
+import { CreatorBadge } from './components/CreatorBadge';
 import { EmailVerifyModal } from './components/OtpWidgets';
 import {
   DrivesExplorer,
@@ -217,7 +218,10 @@ export default function App() {
           </div>
         </div>
 
-        <div className="p-4 border-t border-slate-800/80">
+        <div className="p-4 border-t border-slate-800/80 space-y-3">
+          <div className="px-1">
+            <CreatorBadge variant="dark" />
+          </div>
           <button
             onClick={handleLogout}
             className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-rose-400 hover:bg-slate-900 transition cursor-pointer"
@@ -413,6 +417,10 @@ export default function App() {
               )}
             </>
           )}
+
+          <footer className="mt-10 pt-5 border-t border-slate-200/80">
+            <CreatorBadge variant="light" />
+          </footer>
         </main>
       </div>
 
